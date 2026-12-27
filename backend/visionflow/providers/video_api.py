@@ -595,49 +595,73 @@ class OpenAICompatVideoProvider:
         base, key, _model, _cd = self.resolve_video_endpoint()
         if not base:
             raise VideoProviderError("PROVIDER_UNCONFIGURED", "Video API base URL is not configured.")
+        content_url = f"{base}/v1/videos/{task_id}/content"
+        candidates: list[str] = []
         if video_url:
             if video_url.startswith(("http://", "https://")):
-                url = video_url
+                primary = video_url
             else:
-                url = urljoin(base + "/", video_url.lstrip("/"))
+                primary = urljoin(base + "/", video_url.lstrip("/"))
+            candidates.append(primary)
+            if url_origin(primary) != url_origin(base) and content_url not in candidates:
+                candidates.append(content_url)
         else:
-            url = f"{base}/v1/videos/{task_id}/content"
+            candidates.append(content_url)
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex[:6]}.part"
-        try:
-            # P0-01: confine provider Authorization strictly to approved_base origin even across redirects!
-            req_url = url
-            for _hop in range(3):
-                hdrs = self._headers_for_url(req_url, base, key)
-                resp = requests.get(req_url, headers=hdrs, stream=True, timeout=timeout, allow_redirects=False)
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                    redir = urljoin(req_url, resp.headers["location"])
-                    resp.close()
-                    req_url = redir
+        last_exc: Exception | None = None
+        for idx_c, url in enumerate(candidates):
+            has_fallback = idx_c + 1 < len(candidates)
+            tmp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex[:6]}.part"
+            try:
+                # P0-01: confine provider Authorization strictly to approved_base origin even across redirects!
+                req_url = url
+                for _hop in range(3):
+                    hdrs = self._headers_for_url(req_url, base, key)
+                    resp = requests.get(req_url, headers=hdrs, stream=True, timeout=timeout, allow_redirects=False)
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                        redir = urljoin(req_url, resp.headers["location"])
+                        resp.close()
+                        req_url = redir
+                        continue
+                    break
+                with resp:
+                    if resp.status_code == 404:
+                        raise VideoTaskExpiredError("Upstream video media returned 404.")
+                    if resp.status_code != 200:
+                        if has_fallback and resp.status_code in (403, 500, 502, 503, 504):
+                            last_exc = VideoProviderError("VIDEO_DOWNLOAD_FAILED", f"Video download returned HTTP {resp.status_code}.")
+                            tmp_path.unlink(missing_ok=True)
+                            continue
+                        raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", f"Video download returned HTTP {resp.status_code}.")
+                    total_written = 0
+                    with tmp_path.open("wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=131072):
+                            if chunk:
+                                fh.write(chunk)
+                                total_written += len(chunk)
+                    if total_written <= 0:
+                        raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", "Downloaded video was empty.")
+                os.replace(tmp_path, dest_path)
+                return dest_path
+            except VideoTaskExpiredError:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            except VideoProviderError:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            except requests.Timeout as exc:
+                tmp_path.unlink(missing_ok=True)
+                if has_fallback:
+                    last_exc = VideoProviderError("PROVIDER_TIMEOUT", "Video download timed out.", status_code=504)
                     continue
-                break
-            with resp:
-                if resp.status_code == 404:
-                    raise VideoTaskExpiredError("Upstream video media returned 404.")
-                if resp.status_code != 200:
-                    raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", f"Video download returned HTTP {resp.status_code}.")
-                total_written = 0
-                with tmp_path.open("wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=131072):
-                        if chunk:
-                            fh.write(chunk)
-                            total_written += len(chunk)
-                if total_written <= 0:
-                    raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", "Downloaded video was empty.")
-            os.replace(tmp_path, dest_path)
-            return dest_path
-        except VideoProviderError:
-            tmp_path.unlink(missing_ok=True)
-            raise
-        except requests.Timeout as exc:
-            tmp_path.unlink(missing_ok=True)
-            raise VideoProviderError("PROVIDER_TIMEOUT", "Video download timed out.", status_code=504) from exc
-        except requests.RequestException as exc:
-            tmp_path.unlink(missing_ok=True)
-            raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", "Video download failed.") from exc
+                raise VideoProviderError("PROVIDER_TIMEOUT", "Video download timed out.", status_code=504) from exc
+            except requests.RequestException as exc:
+                tmp_path.unlink(missing_ok=True)
+                if has_fallback:
+                    last_exc = VideoProviderError("VIDEO_DOWNLOAD_FAILED", "Video download failed.")
+                    continue
+                raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", "Video download failed.") from exc
+        if isinstance(last_exc, VideoProviderError):
+            raise last_exc
+        raise VideoProviderError("VIDEO_DOWNLOAD_FAILED", "Video download failed.")

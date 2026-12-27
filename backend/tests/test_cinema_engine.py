@@ -411,3 +411,110 @@ def test_zero_duplicate_billing_checkpoints_resume_boundaries_and_legacy_and_seq
     seq_info = probe_av_streams(Path(seq_res["output_path"]))
     assert seq_info["valid_video"] is True
     assert 7.2 <= seq_info["duration"] <= 8.8  # Full 4s parent + 4s extension!
+
+
+def test_worker_uses_production_poll_interval_and_download_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """TDD regression:
+    1) Production AppConfig defaults video polling to >= 2.0s (not 0.05s unit-test speed) and JobWorker passes it
+       to execute_native_cinema_job / execute_legacy_cinema_job so 360 polls never burn out in 18s.
+    2) download_video() falls back to same-origin {base}/v1/videos/{task_id}/content when an external cross-origin
+       video_url (e.g. Cloudflare-fronted public URL) returns HTTP 403, preserving strict origin-bound Authorization.
+    """
+    from unittest.mock import patch
+    from visionflow.api.app import create_app
+    from visionflow.config import AppConfig, SecretsStore, load_config
+    from visionflow.providers.video_api import OpenAICompatVideoProvider
+
+    monkeypatch.delenv("VF_VIDEO_POLL_INTERVAL_SEC", raising=False)
+    cfg_default = load_config()
+    assert getattr(cfg_default, "env_video_poll_interval_sec", 0.0) >= 2.0
+
+    monkeypatch.setenv("VF_VIDEO_POLL_INTERVAL_SEC", "4.5")
+    cfg_custom = load_config()
+    assert cfg_custom.env_video_poll_interval_sec == 4.5
+    monkeypatch.delenv("VF_VIDEO_POLL_INTERVAL_SEC", raising=False)
+
+    # Verify JobWorker passes config.env_video_poll_interval_sec to execute_native_cinema_job!
+    app = create_app(AppConfig(data_dir=tmp_path / "wf_poll", env_video_poll_interval_sec=4.5), start_worker=False)
+    prj = app.state.repo.create_project(project_type="cinema", title="PollTest")
+    bp = {
+        "title": "PollTest",
+        "synopsis": "",
+        "reels": [{"reel": 1, "duration_sec": 10, "subject": "s", "environment": "e", "action": "a", "camera": "c", "lighting": "l", "sound": "s", "dialogue": []}],
+    }
+    with app.state.db.transaction() as conn:
+        app.state.repo.insert_job(
+            {
+                "id": "job_poll_cfg",
+                "project_id": prj["id"],
+                "title": "PollTest",
+                "operation": "new_film",
+                "cinema_mode": "native_extend",
+                "status": "queued",
+                "active_node": "video",
+                "progress": 5,
+                "stage_code": "USING_APPROVED_BLUEPRINT",
+                "stage_params": {},
+                "stage_text": "queued",
+                "steps": [],
+                "spec": {
+                    "settings": {"title": "PollTest", "script": "hi", "duration_sec": 10, "aspect_ratio": "16:9", "cinema_mode": "native_extend"},
+                    "approved_blueprint": bp,
+                    "reel_plan": [{"reel": 1, "duration_sec": 10, "mode": "generate"}],
+                },
+                "shots": [],
+                "dispatch_id": "11111111-1111-4111-8111-111111111111",
+                "target_duration": 10.0,
+            },
+            conn,
+        )
+    seen_intervals: list[float] = []
+    sample_mp4 = _make_test_mp4(tmp_path / "poll_out.mp4", duration=4.0, width=320, height=180)
+
+    def _spy_native(**kwargs: Any) -> dict[str, Any]:
+        seen_intervals.append(float(kwargs.get("poll_interval_sec", -1.0)))
+        return {"output_path": str(sample_mp4), "duration_sec": 4.0, "width": 320, "height": 180}
+
+    with patch("visionflow.jobs.worker.execute_native_cinema_job", side_effect=_spy_native):
+        app.state.worker.run_job("job_poll_cfg")
+    assert seen_intervals == [4.5]
+
+    # Verify cross-origin 403 fallback to same-origin /v1/videos/{task_id}/content with strict auth origin binding!
+    cfg_dl = AppConfig(
+        data_dir=tmp_path / "dl_fb",
+        env_video_api_base="http://127.0.0.1:18610",
+        env_video_api_key="local-muse-secret",
+    )
+    vp = OpenAICompatVideoProvider(SecretsStore(cfg_dl))
+    seen_reqs: list[tuple[str, str | None]] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, body: bytes = b"") -> None:
+            self.status_code = status_code
+            self.headers: dict[str, str] = {}
+            self._body = body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_content(self, chunk_size: int = 131072):
+            if self._body:
+                yield self._body
+        def close(self):
+            pass
+
+    def _fake_get(url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> _Resp:
+        seen_reqs.append((url, (headers or {}).get("Authorization")))
+        if url.startswith("https://external.example/"):
+            return _Resp(403, b"blocked by edge")
+        return _Resp(200, b"\x00\x00\x00\x18ftypmp42" + b"0" * 64)
+
+    dest_fb = tmp_path / "fallback.mp4"
+    with patch("requests.get", side_effect=_fake_get):
+        vp.download_video("task_fb_1", dest_fb, video_url="https://external.example/v1/media/clip.mp4")
+    assert dest_fb.is_file() and dest_fb.stat().st_size > 16
+    assert seen_reqs == [
+        ("https://external.example/v1/media/clip.mp4", None),
+        ("http://127.0.0.1:18610/v1/videos/task_fb_1/content", "Bearer local-muse-secret"),
+    ]
+

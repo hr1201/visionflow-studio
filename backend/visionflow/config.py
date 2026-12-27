@@ -120,6 +120,7 @@ class AppConfig:
     env_video_api_key: str = ""
     env_video_model: str = "muse-video-2.0"
     env_video_cooldown_sec: int = 60
+    env_video_poll_interval_sec: float = 3.0
 
     env_llm_api_base: str | None = None
     env_llm_api_key: str | None = None
@@ -136,6 +137,7 @@ class AppConfig:
             self.web_dist_dir = Path(self.web_dist_dir).resolve()
         self.worker_concurrency = max(1, min(8, int(self.worker_concurrency or 1)))
         self.env_video_cooldown_sec = max(1, min(3600, int(self.env_video_cooldown_sec or 60)))
+        self.env_video_poll_interval_sec = max(0.01, min(30.0, float(self.env_video_poll_interval_sec or 3.0)))
 
     @property
     def db_path(self) -> Path:
@@ -174,6 +176,13 @@ def load_config() -> AppConfig:
         except ValueError:
             return default
 
+    def _float_env(name: str, default: float) -> float:
+        val = os.environ.get(name, "").strip()
+        try:
+            return float(val) if val else default
+        except ValueError:
+            return default
+
     llm_base_raw = os.environ.get("VF_LLM_API_BASE", "").strip()
     llm_key_raw = os.environ.get("VF_LLM_API_KEY", "").strip()
     tts_proxy_raw = os.environ.get("VF_TTS_PROXY", "").strip()
@@ -198,6 +207,7 @@ def load_config() -> AppConfig:
         env_video_api_key=os.environ.get("VF_VIDEO_API_KEY", "").strip(),
         env_video_model=os.environ.get("VF_VIDEO_MODEL", "muse-video-2.0").strip() or "muse-video-2.0",
         env_video_cooldown_sec=_int_env("VF_VIDEO_COOLDOWN_SEC", 60),
+        env_video_poll_interval_sec=_float_env("VF_VIDEO_POLL_INTERVAL_SEC", 3.0),
         env_llm_api_base=llm_base_raw or None,
         env_llm_api_key=llm_key_raw or None,
         env_llm_model=os.environ.get("VF_LLM_MODEL", "muse-spark").strip() or "muse-spark",

@@ -995,6 +995,7 @@ class JobWorker:
                 reconciliation_required=reconciliation_req,
                 authorized_duration=auth_dur,
                 reel_plan=auth_rp,
+                poll_interval_sec=self.config.env_video_poll_interval_sec,
             )
         else:
             rendered = execute_native_cinema_job(
@@ -1013,6 +1014,7 @@ class JobWorker:
                 reconciliation_required=reconciliation_req,
                 authorized_duration=auth_dur,
                 reel_plan=auth_rp,
+                poll_interval_sec=self.config.env_video_poll_interval_sec,
             )
 
         done_steps = [
