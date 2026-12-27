@@ -1,0 +1,43 @@
+# Private design notes and local collaboration state
+/docs/superpowers/
+.codex/
+.agents/
+.aws/
+.env
+.env.*
+!.env.example
+secrets.json
+*.pem
+*.key
+data/
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+backend/build/
+backend/dist/
+
+# Frontend
+node_modules/
+web/dist/
+web/coverage/
+web/test-results/
+*.tsbuildinfo
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

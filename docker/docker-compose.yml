@@ -1,0 +1,22 @@
+services:
+  visionflow:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      VF_DATA_DIR: /data
+      VF_WEB_DIST_DIR: /app/web/dist
+    volumes:
+      - ./data:/data
+    ports:
+      # For LAN/WAN access, set VF_ACCESS_TOKEN first, then replace 127.0.0.1 with 0.0.0.0.
+      - "127.0.0.1:${VF_PORT:-8000}:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
