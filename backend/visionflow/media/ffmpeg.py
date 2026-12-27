@@ -582,6 +582,71 @@ def render_native_cinema_film(
     }
 
 
+def prepare_extend_reference_clip(
+    src_path: Path,
+    dest_path: Path,
+    *,
+    max_bytes: int = 18 * 1024 * 1024,
+    tail_sec: float = 10.0,
+) -> tuple[Path, float]:
+    """Ensure an extend @Video1 reference clip stays compact and well below provider upload caps (e.g. 40 MiB).
+
+    Small clips (<= max_bytes and <= 30s) pass through unchanged with zero re-encoding overhead.
+    Oversized clips (such as high-bitrate 25s reels or 75s+ sequel parents) are trimmed to their final
+    ``tail_sec`` seconds at <= 720p H.264/AAC so visual, motion, and audio continuity are preserved
+    without blowing past upstream single-attachment limits.
+    """
+    info = probe_av_streams(src_path)
+    if not info["valid_video"]:
+        raise FFmpegError("Extend reference video is invalid or unreadable.")
+    dur = float(info["duration"])
+    if src_path.stat().st_size <= max_bytes and dur <= 30.0:
+        return src_path, dur
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dest_path.parent / f".{dest_path.stem}.{uuid.uuid4().hex[:6]}.mp4"
+    start_sec = max(0.0, dur - max(2.0, float(tail_sec)))
+    vf = "scale=-2:'min(720,ih)',fps=24"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{start_sec:.3f}",
+        "-i",
+        str(src_path),
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "fast",
+        "-crf",
+        "24",
+        "-maxrate",
+        "3500k",
+        "-bufsize",
+        "7000k",
+    ]
+    if info.get("has_audio"):
+        cmd.extend(["-map", "0:V:0", "-map", "0:a:0", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k"])
+    else:
+        cmd.extend(["-map", "0:V:0", "-an"])
+    cmd.extend(["-movflags", "+faststart", str(tmp_out)])
+    try:
+        run_ffmpeg(cmd)
+        out_info = probe_av_streams(tmp_out)
+        if not out_info["valid_video"]:
+            tmp_out.unlink(missing_ok=True)
+            raise FFmpegError("Compacted extend reference clip failed FFprobe validation.")
+        os.replace(tmp_out, dest_path)
+        return dest_path, float(out_info["duration"])
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
 def render_legacy_film(
     work_dir: Path,
     aspect_ratio: str,

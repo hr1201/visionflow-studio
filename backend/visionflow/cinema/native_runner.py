@@ -9,6 +9,7 @@ from visionflow.cinema.prompt_compiler import compile_reel_prompt, compute_reel_
 from visionflow.media.ffmpeg import (
     FFmpegError,
     VIDEO_API_SIZE_MAP,
+    prepare_extend_reference_clip,
     probe_av_streams,
     probe_av_streams_cached,
     render_native_cinema_film,
@@ -1107,16 +1108,31 @@ def execute_native_cinema_job(
                         failed_stage="video",
                         failed_reel=idx,
                     )
+                ext_ref_clip: Path | None = None
+                ext_ref_dur = 0.0
+                if is_ext and prev_clip is not None:
+                    try:
+                        ext_ref_clip, ext_ref_dur = prepare_extend_reference_clip(
+                            prev_clip,
+                            work_dir / f"extend_ref_{idx:02d}.mp4",
+                        )
+                    except FFmpegError as exc:
+                        raise CinemaExecutionError(
+                            "MEDIA_PROBE_FAILED",
+                            f"Failed to prepare extend reference clip for reel {idx}.",
+                            failed_stage="video",
+                            failed_reel=idx,
+                        ) from exc
                 shot["submission_phase"] = "submitting"
                 shot["pending_generation_fingerprint"] = fp
-                shot["extend_ref_duration"] = prev_dur if is_ext else 0.0
+                shot["extend_ref_duration"] = ext_ref_dur if is_ext else 0.0
                 on_checkpoint(internal_state)
                 if on_progress:
                     stage = "EXTENDING_VIDEO" if is_ext else "SUBMITTING_VIDEO"
                     on_progress(stage, {"reel": idx, "total_reels": total_reels}, 20 + int((idx - 1) * 55 / total_reels))
 
                 ref_imgs = active_paths if active_paths else None
-                ref_vids = [prev_clip] if is_ext else None
+                ref_vids = [ext_ref_clip] if (is_ext and ext_ref_clip is not None) else None
                 try:
                     sub = video_provider.submit_video(
                         prompt=compiled_prompt,

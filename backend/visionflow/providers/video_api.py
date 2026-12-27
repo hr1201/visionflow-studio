@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -68,6 +69,18 @@ def _auth_headers(api_key: str | None) -> dict[str, str]:
     return headers
 
 
+def _sniff_attachment_mime(raw: bytes, default_mime: str) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp":
+        return "video/mp4"
+    return default_mime
+
+
 class OpenAICompatVideoProvider:
     """Generic OpenAI-compatible Video, Image & Chat Completions provider with optional Muse2API pool detection."""
 
@@ -80,6 +93,7 @@ class OpenAICompatVideoProvider:
         self._total_accounts: int | None = None
         self._available_accounts: int | None = None
         self._last_llm_state: str = "unknown"
+        self._json_attachment_origins: set[str] = set()
 
     def resolve_video_endpoint(
         self,
@@ -136,6 +150,7 @@ class OpenAICompatVideoProvider:
             self._total_accounts = None
             self._available_accounts = None
             self._last_llm_state = "unknown"
+            self._json_attachment_origins.clear()
 
     def _probe_accounts_pool(self, base: str, key: str | None, timeout: int = 10) -> tuple[bool, int | None, int | None]:
         """Optionally probe Muse2API /admin/accounts; 404/405/501 simply marks pool_supported=False."""
@@ -442,6 +457,7 @@ class OpenAICompatVideoProvider:
         use_model = (model or default_model or "muse-video-2.0").strip()
 
         files_to_close: list[Any] = []
+        opened_attachments: list[tuple[str, Path, Any, str]] = []
         multipart_files: list[tuple[str, tuple[str, Any, str]]] = []
         form_data: dict[str, str] = {
             "model": use_model,
@@ -466,6 +482,7 @@ class OpenAICompatVideoProvider:
                     raise
                 except OSError as exc:
                     raise VideoProviderError("CHECKPOINT_INVALID", f"Required {field} attachment could not be opened.") from exc
+                opened_attachments.append((field, path, fh, mime))
                 multipart_files.append((field, (path.name, fh, mime)))
 
             if input_reference is not None:
@@ -475,17 +492,69 @@ class OpenAICompatVideoProvider:
             for vid in (reference_videos or []):
                 _open_required(vid, "reference_videos", "video/mp4")
 
+            def _build_json_attachment_payload() -> dict[str, Any]:
+                body: dict[str, Any] = {
+                    "model": use_model,
+                    "prompt": prompt,
+                    "seconds": int(seconds),
+                    "size": size,
+                }
+                imgs_b64: list[str] = []
+                vids_b64: list[str] = []
+                for field, _p, fh, default_mime in opened_attachments:
+                    fh.seek(0)
+                    raw = fh.read()
+                    if not raw:
+                        raise VideoProviderError("CHECKPOINT_INVALID", f"Required {field} attachment is empty.")
+                    mime = _sniff_attachment_mime(raw, default_mime)
+                    data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+                    if field == "reference_videos":
+                        vids_b64.append(data_url)
+                    else:
+                        imgs_b64.append(data_url)
+                if imgs_b64:
+                    body["images"] = imgs_b64
+                if vids_b64:
+                    body["videos"] = vids_b64
+                    body["video_mode"] = "extend"
+                return body
+
             headers = _auth_headers(key)
+            base_origin = url_origin(base)
             # P0-03: forbid automatic 307/308 redirects so a claimed dispatch issues AT MOST ONE billable POST!
-            if multipart_files:
-                resp = requests.post(
-                    f"{base}/v1/videos",
-                    headers=headers,
-                    data=form_data,
-                    files=multipart_files,
-                    timeout=timeout,
-                    allow_redirects=False,
-                )
+            if opened_attachments:
+                with self._lock:
+                    prefer_json = (self._pool_supported is True) or (base_origin in self._json_attachment_origins)
+                if prefer_json:
+                    resp = requests.post(
+                        f"{base}/v1/videos",
+                        headers={**headers, "Content-Type": "application/json"},
+                        json=_build_json_attachment_payload(),
+                        timeout=timeout,
+                        allow_redirects=False,
+                    )
+                else:
+                    resp = requests.post(
+                        f"{base}/v1/videos",
+                        headers=headers,
+                        data=form_data,
+                        files=multipart_files,
+                        timeout=timeout,
+                        allow_redirects=False,
+                    )
+                    # HTTP 415/422 is a definite request-schema rejection (e.g. FastAPI JSON-only VideoRequest
+                    # rejecting multipart before handler execution; zero task created). Retry once as JSON data URLs.
+                    if int(getattr(resp, "status_code", 0) or 0) in (415, 422):
+                        resp = requests.post(
+                            f"{base}/v1/videos",
+                            headers={**headers, "Content-Type": "application/json"},
+                            json=_build_json_attachment_payload(),
+                            timeout=timeout,
+                            allow_redirects=False,
+                        )
+                        if int(getattr(resp, "status_code", 0) or 0) in (200, 201, 202):
+                            with self._lock:
+                                self._json_attachment_origins.add(base_origin)
             else:
                 resp = requests.post(
                     f"{base}/v1/videos",

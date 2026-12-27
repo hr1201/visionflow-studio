@@ -422,6 +422,8 @@ def test_worker_uses_production_poll_interval_and_download_fallback(tmp_path: Pa
     """
     from unittest.mock import patch
     from visionflow.api.app import create_app
+    from unittest.mock import MagicMock, patch
+
     from visionflow.config import AppConfig, SecretsStore, load_config
     from visionflow.providers.video_api import OpenAICompatVideoProvider
 
@@ -517,4 +519,88 @@ def test_worker_uses_production_poll_interval_and_download_fallback(tmp_path: Pa
         ("https://external.example/v1/media/clip.mp4", None),
         ("http://127.0.0.1:18610/v1/videos/task_fb_1/content", "Bearer local-muse-secret"),
     ]
+
+
+def test_submit_video_json_data_url_fallback_and_extend_tail_compaction(tmp_path: Path) -> None:
+    """Muse2API JSON VideoRequest compatibility (422 multipart -> JSON data-URL + video_mode=extend)
+    and compact tail reference extraction for oversized extend sources."""
+    from unittest.mock import MagicMock, patch
+
+    from visionflow.config import AppConfig, SecretsStore
+    from visionflow.media.ffmpeg import prepare_extend_reference_clip, probe_av_streams
+    from visionflow.providers.video_api import OpenAICompatVideoProvider
+
+    cfg = AppConfig(
+        data_dir=tmp_path / "json_fb",
+        env_video_api_base="http://127.0.0.1:18610",
+        env_video_api_key="muse-test-key",
+    )
+    vp = OpenAICompatVideoProvider(SecretsStore(cfg))
+    img_p = tmp_path / "ref.jpg"
+    img_p.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+    vid_p = _make_test_mp4(tmp_path / "prev_clip.mp4", duration=12.0, width=640, height=360)
+
+    posts: list[dict[str, Any]] = []
+
+    def _fake_post(url: str, **kwargs: Any) -> MagicMock:
+        posts.append(
+            {
+                "url": url,
+                "allow_redirects": kwargs.get("allow_redirects"),
+                "has_files": bool(kwargs.get("files")),
+                "json": kwargs.get("json"),
+            }
+        )
+        if kwargs.get("files"):
+            return MagicMock(status_code=422, json=lambda: {"detail": "JSON body required"})
+        return MagicMock(status_code=200, json=lambda: {"id": f"task_json_{len(posts)}", "status": "queued"})
+
+    with patch("requests.post", side_effect=_fake_post):
+        r1 = vp.submit_video(
+            prompt="Continue lighthouse scene",
+            seconds=25,
+            size="2016x864",
+            reference_images=[img_p],
+            reference_videos=[vid_p],
+        )
+        r2 = vp.submit_video(
+            prompt="Continue fireworks scene",
+            seconds=20,
+            size="2016x864",
+            reference_videos=[vid_p],
+        )
+
+    assert r1["id"] == "task_json_2"
+    assert r2["id"] == "task_json_3"
+    # First call: multipart rejected 422 -> single JSON retry; second call: cached origin goes straight to JSON!
+    assert len(posts) == 3
+    assert posts[0]["has_files"] is True and posts[0]["allow_redirects"] is False
+    assert posts[1]["has_files"] is False and posts[1]["allow_redirects"] is False
+    assert posts[2]["has_files"] is False and posts[2]["allow_redirects"] is False
+    j1 = posts[1]["json"]
+    assert j1["video_mode"] == "extend"
+    assert isinstance(j1["images"], list) and j1["images"][0].startswith("data:image/jpeg;base64,")
+    assert isinstance(j1["videos"], list) and j1["videos"][0].startswith("data:video/mp4;base64,")
+    j2 = posts[2]["json"]
+    assert j2["video_mode"] == "extend"
+    assert "images" not in j2
+    assert isinstance(j2["videos"], list) and j2["videos"][0].startswith("data:video/mp4;base64,")
+
+    # Small clip under max_bytes & <= 30s passes through unchanged
+    passthrough_path, passthrough_dur = prepare_extend_reference_clip(
+        vid_p, tmp_path / "unused_tail.mp4", max_bytes=10 * 1024 * 1024, tail_sec=5.0
+    )
+    assert passthrough_path == vid_p
+    assert abs(passthrough_dur - 12.0) < 0.5
+
+    # Oversized clip is compacted to a valid crisp tail clip
+    tail_dest = tmp_path / "tail_ref.mp4"
+    tail_path, tail_dur = prepare_extend_reference_clip(
+        vid_p, tail_dest, max_bytes=1024, tail_sec=5.0
+    )
+    assert tail_path == tail_dest and tail_dest.is_file()
+    info = probe_av_streams(tail_dest)
+    assert info["valid_video"] is True
+    assert 4.0 <= tail_dur <= 6.0
+
 
