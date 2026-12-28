@@ -4,6 +4,7 @@ import type { JobPublicDTO } from '../../api/types'
 import { useI18n } from '../../i18n'
 import { EmptyState } from '../../design/primitives'
 import { MediaPlayer } from '../../components/MediaPlayer'
+import { DouyinPublishAction } from '../publish/DouyinPublishModal'
 
 interface Props {
   jobs: JobPublicDTO[]
@@ -44,8 +45,11 @@ export function Releases({jobs, initialId, archived, onSelect, onSequel}:Props) 
   }
   return <div className="stack">
     <h2>{movie.title}</h2>
-    <MediaPlayer job={movie} actions={parent => movie.can_extend && parent.media_revision===movie.media_revision && !archived &&
-      <button className="primary" onClick={()=>onSequel(movie)}><Plus size={15}/>{t('续拍下一幕','Shoot a sequel')}</button>}/>
+    <MediaPlayer job={movie} actions={displayed => <>
+      {movie.can_extend && displayed.media_revision===movie.media_revision && !archived &&
+        <button className="primary" onClick={()=>onSequel(movie)}><Plus size={15}/>{t('续拍下一幕','Shoot a sequel')}</button>}
+      <DouyinPublishAction displayed={displayed} archived={archived}/>
+    </>}/>
     <h3>{t('续拍血缘','Film lineage')}</h3>
     <ul className="vf-lineage">{branch(null,0)}</ul>
   </div>

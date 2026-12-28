@@ -83,6 +83,14 @@ def build_projects_router(
                             "Cannot archive project while jobs are running.",
                             {"job_ids": running},
                         )
+                    busy_pubs = repo.unresolved_publish_ids_for_project(project_id, conn=conn)
+                    if busy_pubs:
+                        raise ApiError(
+                            409,
+                            "PUBLISH_BUSY",
+                            "Cannot modify or delete while an active or reconciling publish job exists.",
+                            {"publish_job_ids": busy_pubs},
+                        )
                 status = body.status
             cover_id = row["cover_asset_id"]
             if "cover_asset_id" in body.model_fields_set:
@@ -161,6 +169,14 @@ def build_projects_router(
                     "JOB_BUSY",
                     "Cannot delete project while jobs are running.",
                     {"job_ids": running},
+                )
+            busy_pubs = repo.unresolved_publish_ids_for_project(project_id, conn=conn)
+            if busy_pubs:
+                raise ApiError(
+                    409,
+                    "PUBLISH_BUSY",
+                    "Cannot modify or delete while an active or reconciling publish job exists.",
+                    {"publish_job_ids": busy_pubs},
                 )
             owned_assets = conn.execute(
                 "SELECT id, rel_path FROM assets WHERE project_id = ?",

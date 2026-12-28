@@ -93,8 +93,8 @@ class AuthManager:
         if request.method.upper() in SAFE_HTTP_METHODS:
             return
         origin = request.headers.get("origin")
-        if not origin:
-            return
+        if not origin or not origin.strip():
+            raise ApiError(403, "FORBIDDEN", "Same-origin Origin header is required for cookie-authenticated requests.")
         try:
             norm_origin = url_origin(origin.strip())
         except ValueError as exc:

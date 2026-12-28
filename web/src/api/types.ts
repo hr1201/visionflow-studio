@@ -500,7 +500,100 @@ export interface ProviderTestResponse {
   provider_status: ProviderStatusDTO;
 }
 
+export interface PublishCapabilitiesDTO {
+  douyin_enabled: boolean;
+  auth_configured: boolean;
+  effective_enabled: boolean;
+  playwright_available: boolean;
+  chromium_available: boolean;
+  max_concurrency: Int;
+  active_browser_sessions: Int;
+  disabled_reason: "FEATURE_DISABLED" | "AUTH_REQUIRED" | null;
+}
+
+export interface PublishAccountPublicDTO {
+  id: string;
+  platform: "douyin";
+  label: string;
+  platform_uid: string;
+  platform_nickname: string | null;
+  status: "ready" | "expired" | "needs_verification";
+  state_revision: Int;
+  last_verified_at: Timestamp | null;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface DouyinLoginSessionDTO {
+  id: string;
+  account_id: string | null;
+  label: string | null;
+  status: "starting" | "qr_ready" | "scanned" | "succeeded" | "expired" | "failed" | "cancelled";
+  qr_url: string | null;
+  qr_updated_at: Timestamp | null;
+  expires_at: Timestamp;
+  error_code: ErrorCode | null;
+  error: string | null;
+}
+
+export type PublishStageCode =
+  | "QUEUED" | "PREPARING_MEDIA" | "CHECKING_SESSION" | "DOUYIN_UPLOADING_VIDEO"
+  | "DOUYIN_FILLING_METADATA" | "DOUYIN_AWAITING_SUBMIT_AUTH" | "DOUYIN_SUBMITTING"
+  | "DONE" | "NEEDS_RECONCILIATION" | "FAILED" | "CANCELLED";
+export type PublishStatus = "queued" | "preparing" | "uploading" | "submitting"
+  | "done" | "failed" | "needs_reconciliation" | "cancelled";
+export type PublishMode = "draft" | "scheduled" | "immediate";
+export type PublishFraming = "original" | "letterbox_9_16";
+export type PublishResolution = "confirmed_published" | "confirmed_not_published";
+
+export interface DouyinCopy {
+  title: string;
+  description: string;
+  hashtags: string[];
+}
+
+export interface DouyinPublishRequest extends DouyinCopy {
+  request_id: UUIDv4;
+  media_revision: Int;
+  account_id: string;
+  mode: PublishMode;
+  schedule_at: Timestamp | null;
+  framing: PublishFraming;
+}
+
+export interface PublishJobPublicDTO extends Omit<DouyinPublishRequest, "request_id" | "media_revision"> {
+  id: string;
+  platform: "douyin";
+  project_id: string;
+  source_job_id: string;
+  source_media_revision: Int;
+  account_label: string;
+  status: PublishStatus;
+  progress: Int;
+  stage_code: PublishStageCode;
+  stage_text: string;
+  has_diagnostic_screenshot: boolean;
+  screenshot_url: string | null;
+  remote_item_id: string | null;
+  error_code: ErrorCode | null;
+  error: string | null;
+  reconciled_at: Timestamp | null;
+  reconcile_outcome: PublishResolution | null;
+  reconcile_note: string | null;
+  state_revision: Int;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export type PublishAcceptedResponse = AcceptedResponse & {
+  publish_job_id: string;
+  publish_job: PublishJobPublicDTO;
+};
+
 export interface SnapshotPayload {
+  publish_capabilities?: PublishCapabilitiesDTO;
+  publish_accounts?: PublishAccountPublicDTO[];
+  publish_jobs?: PublishJobPublicDTO[];
   projects: ProjectDTO[];
   jobs: JobPublicDTO[];
   assets: AssetDTO[];
@@ -510,6 +603,9 @@ export interface SnapshotPayload {
 
 export interface EventMap {
   snapshot: SnapshotPayload;
+  "publish.updated": { publish_job: PublishJobPublicDTO };
+  "publish_account.updated": { account: PublishAccountPublicDTO };
+  "publish_account.deleted": { account_id: string };
 
   "job.updated": {
     job: JobPublicDTO;
@@ -634,6 +730,8 @@ export type JobFailureCode =
   | "INTERNAL_ERROR";
 
 export interface WireLocaleCatalog {
+  publishStage: Record<PublishStageCode, string>;
+  publishStatus: Record<PublishStatus, string>;
   stage: Record<StageCode, string>;
   step: Record<StepDetailCode, string>;
   resume: Record<ResumeMode, string>;
@@ -645,6 +743,36 @@ export interface WireLocaleCatalog {
 
 export type ErrorCode =
   | JobFailureCode
+  | "DOUYIN_DISABLED"
+  | "DOUYIN_AUTH_REQUIRED"
+  | "DOUYIN_RUNTIME_UNAVAILABLE"
+  | "BROWSER_BUSY"
+  | "ACCOUNT_BUSY"
+  | "PUBLISH_BUSY"
+  | "ACCOUNT_NOT_FOUND"
+  | "ACCOUNT_NOT_READY"
+  | "ACCOUNT_IDENTITY_MISMATCH"
+  | "LOGIN_SESSION_NOT_FOUND"
+  | "PUBLISH_JOB_NOT_FOUND"
+  | "PUBLISH_CONFLICT_UNRESOLVED"
+  | "INVALID_SCHEDULE_TIME"
+  | "CANNOT_CANCEL_SUBMITTING"
+  | "PUBLISH_ALREADY_TERMINAL"
+  | "PUBLISH_NOT_RECONCILING"
+  | "PUBLISH_WORKER_STILL_ACTIVE"
+  | "MEDIA_REVISION_MISMATCH"
+  | "RELEASE_NOT_READY"
+  | "DOUYIN_LOGIN_EXPIRED"
+  | "INVALID_SESSION_DATA"
+  | "DOUYIN_VERIFICATION_REQUIRED"
+  | "DOUYIN_SCHEDULE_EXPIRED"
+  | "DOUYIN_UPLOAD_FAILED"
+  | "DOUYIN_SELECTOR_CHANGED"
+  | "DOUYIN_TIMEOUT"
+  | "DOUYIN_PACKAGE_FAILED"
+  | "DOUYIN_DISK_LOW"
+  | "RECONCILED_NOT_PUBLISHED"
+  | "PUBLISH_CANCELLED"
   | "BAD_REQUEST"
   | "INVALID_JSON"
   | "INVALID_RANGE"

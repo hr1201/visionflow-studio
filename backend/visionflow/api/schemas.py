@@ -381,3 +381,59 @@ class VideoTestRequest(StrictModel):
     api_base: str | None = None
     api_key: str | None = None
     model: str | None = None
+
+
+DouyinPublishMode = Literal["draft", "scheduled", "immediate"]
+DouyinFraming = Literal["original", "letterbox_9_16"]
+PublishReconcileResolution = Literal["confirmed_published", "confirmed_not_published"]
+
+
+class DouyinLoginSessionCreateRequest(StrictModel):
+    label: str | None = Field(default=None, min_length=1, max_length=60)
+    account_id: str | None = Field(default=None, min_length=4, max_length=128)
+
+
+class DouyinImportSessionRequest(StrictModel):
+    raw_session: str = Field(min_length=1, max_length=524_288)
+    label: str | None = Field(default=None, min_length=1, max_length=60)
+    account_id: str | None = Field(default=None, min_length=4, max_length=128)
+
+
+class DouyinDraftCopyRequest(StrictModel):
+    media_revision: int = Field(ge=1)
+
+    @field_validator("media_revision", mode="before")
+    @classmethod
+    def _strict_rev(cls, v: Any) -> int:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("media_revision must be an integer")
+        return v
+
+
+class DouyinPublishRequest(StrictModel):
+    request_id: str
+    media_revision: int = Field(ge=1)
+    account_id: str = Field(min_length=4, max_length=128)
+    mode: DouyinPublishMode = "draft"
+    schedule_at: str | None = Field(default=None, max_length=64)
+    framing: DouyinFraming = "original"
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=600)
+    hashtags: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("request_id")
+    @classmethod
+    def _v_req(cls, v: str) -> str:
+        return _validate_uuid4(v)
+
+    @field_validator("media_revision", mode="before")
+    @classmethod
+    def _strict_rev(cls, v: Any) -> int:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("media_revision must be an integer")
+        return v
+
+
+class PublishReconcileRequest(StrictModel):
+    resolution: PublishReconcileResolution
+    note: str | None = Field(default=None, max_length=200)

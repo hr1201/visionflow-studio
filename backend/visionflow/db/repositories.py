@@ -346,6 +346,21 @@ class Repository:
                 if r["jid"] not in b["job_ids"]:
                     b["job_ids"].append(r["jid"])
 
+        # 4. Unresolved publish jobs referencing this pinned source release asset
+        for r in conn.execute(
+            """
+            SELECT pj.source_job_id AS jid, p.id AS pid, p.title AS ptitle
+            FROM publish_jobs pj
+            JOIN projects p ON p.id = pj.project_id
+            WHERE pj.source_asset_id = ?
+              AND pj.status IN ('queued','preparing','uploading','submitting','needs_reconciliation')
+            """,
+            (asset_id,),
+        ).fetchall():
+            b = _bucket(r["pid"], r["ptitle"])
+            if r["jid"] not in b["job_ids"]:
+                b["job_ids"].append(r["jid"])
+
         return list(by_project.values())
 
     def _asset_from_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -1047,3 +1062,447 @@ class Repository:
             """,
             (request_id, method, canonical_path, payload_sha256, _jdumps(job_ids), _jdumps(response), utc_now_iso()),
         )
+
+    # ---------- Publishing Accounts & Jobs ----------
+
+    @staticmethod
+    def _publish_account_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "platform": str(row["platform"]),
+            "label": str(row["label"]),
+            "platform_uid": str(row["platform_uid"]),
+            "platform_nickname": row["platform_nickname"],
+            "storage_rel_path": str(row["storage_rel_path"]),
+            "status": str(row["status"]),
+            "state_revision": int(row["state_revision"] or 1),
+            "last_verified_at": row["last_verified_at"],
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _publish_job_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        raw_tags = _jloads(row["hashtags_json"], [])
+        hashtags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        return {
+            "id": str(row["id"]),
+            "platform": str(row["platform"]),
+            "project_id": str(row["project_id"]),
+            "source_job_id": str(row["source_job_id"]),
+            "source_media_revision": int(row["source_media_revision"]),
+            "source_asset_id": str(row["source_asset_id"]),
+            "source_asset_sha256": str(row["source_asset_sha256"]),
+            "account_id": str(row["account_id"]),
+            "account_label": str(row["account_label"]),
+            "expected_platform_uid": str(row["expected_platform_uid"]),
+            "mode": str(row["mode"]),
+            "schedule_at": row["schedule_at"],
+            "framing": str(row["framing"]),
+            "title": str(row["title"]),
+            "description": str(row["description"] or ""),
+            "hashtags": hashtags,
+            "status": str(row["status"]),
+            "progress": int(row["progress"] or 0),
+            "stage_code": str(row["stage_code"] or "QUEUED"),
+            "stage_text": str(row["stage_text"] or ""),
+            "dispatch_id": str(row["dispatch_id"]),
+            "worker_owner": row["worker_owner"],
+            "worker_pid": int(row["worker_pid"]) if row["worker_pid"] is not None else None,
+            "worker_pgid": int(row["worker_pgid"]) if row["worker_pgid"] is not None else None,
+            "worker_started_at": float(row["worker_started_at"]) if row["worker_started_at"] is not None else None,
+            "authorized_at": float(row["authorized_at"]) if row["authorized_at"] is not None else None,
+            "quiescence_deadline": float(row["quiescence_deadline"]) if row["quiescence_deadline"] is not None else None,
+            "worker_terminated_at": float(row["worker_terminated_at"]) if row["worker_terminated_at"] is not None else None,
+            "packaged_rel_path": row["packaged_rel_path"],
+            "screenshot_rel_path": row["screenshot_rel_path"],
+            "remote_item_id": row["remote_item_id"],
+            "error_code": row["error_code"],
+            "error_message": row["error_message"],
+            "reconciled_at": row["reconciled_at"],
+            "reconcile_outcome": row["reconcile_outcome"],
+            "reconcile_note": row["reconcile_note"],
+            "state_revision": int(row["state_revision"] or 1),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_publish_accounts_raw(
+        self,
+        platform: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM publish_accounts"
+        params: list[Any] = []
+        if platform:
+            sql += " WHERE platform = ?"
+            params.append(platform)
+        sql += " ORDER BY created_at DESC, id DESC"
+        if conn is not None:
+            return [self._publish_account_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+        with self.db.read() as c:
+            return [self._publish_account_row_to_dict(r) for r in c.execute(sql, params).fetchall()]
+
+    def get_publish_account_raw(
+        self,
+        account_id: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        if conn is not None:
+            row = conn.execute("SELECT * FROM publish_accounts WHERE id = ?", (account_id,)).fetchone()
+            return self._publish_account_row_to_dict(row) if row is not None else None
+        with self.db.read() as c:
+            row = c.execute("SELECT * FROM publish_accounts WHERE id = ?", (account_id,)).fetchone()
+            return self._publish_account_row_to_dict(row) if row is not None else None
+
+    def get_publish_account_by_uid(
+        self,
+        platform: str,
+        platform_uid: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM publish_accounts WHERE platform = ? AND platform_uid = ?"
+        if conn is not None:
+            row = conn.execute(sql, (platform, platform_uid)).fetchone()
+            return self._publish_account_row_to_dict(row) if row is not None else None
+        with self.db.read() as c:
+            row = c.execute(sql, (platform, platform_uid)).fetchone()
+            return self._publish_account_row_to_dict(row) if row is not None else None
+
+    def upsert_publish_account(
+        self,
+        *,
+        platform: str,
+        label: str,
+        platform_uid: str,
+        platform_nickname: str | None,
+        storage_rel_path: str,
+        status: str = "ready",
+        account_id: str | None = None,
+        last_verified_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        verified_ts = last_verified_at if last_verified_at is not None else now
+
+        def _do(c: sqlite3.Connection) -> dict[str, Any]:
+            existing = c.execute(
+                "SELECT * FROM publish_accounts WHERE platform = ? AND platform_uid = ?",
+                (platform, platform_uid),
+            ).fetchone()
+            if existing is not None:
+                eff_label = label.strip() or str(existing["label"])
+                eff_nick = platform_nickname if platform_nickname is not None else existing["platform_nickname"]
+                c.execute(
+                    """
+                    UPDATE publish_accounts
+                    SET label = ?, platform_nickname = ?, storage_rel_path = ?,
+                        status = ?, state_revision = state_revision + 1,
+                        last_verified_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (eff_label, eff_nick, storage_rel_path, status, verified_ts, now, existing["id"]),
+                )
+                row = c.execute("SELECT * FROM publish_accounts WHERE id = ?", (existing["id"],)).fetchone()
+                assert row is not None
+                return self._publish_account_row_to_dict(row)
+
+            aid = account_id or new_id("acc")
+            eff_label = label.strip() or (platform_nickname or "Douyin Account")
+            c.execute(
+                """
+                INSERT INTO publish_accounts(
+                    id, platform, label, platform_uid, platform_nickname,
+                    storage_rel_path, status, state_revision, last_verified_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (aid, platform, eff_label, platform_uid, platform_nickname, storage_rel_path, status, verified_ts, now, now),
+            )
+            row = c.execute("SELECT * FROM publish_accounts WHERE id = ?", (aid,)).fetchone()
+            assert row is not None
+            return self._publish_account_row_to_dict(row)
+
+        if conn is not None:
+            return _do(conn)
+        with self.db.transaction() as c:
+            return _do(c)
+
+    def update_publish_account_status(
+        self,
+        account_id: str,
+        *,
+        status: str,
+        platform_nickname: str | None = None,
+        last_verified_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+
+        def _do(c: sqlite3.Connection) -> dict[str, Any] | None:
+            row = c.execute("SELECT * FROM publish_accounts WHERE id = ?", (account_id,)).fetchone()
+            if row is None:
+                return None
+            eff_nick = platform_nickname if platform_nickname is not None else row["platform_nickname"]
+            eff_ver = last_verified_at if last_verified_at is not None else row["last_verified_at"]
+            c.execute(
+                """
+                UPDATE publish_accounts
+                SET status = ?, platform_nickname = ?, last_verified_at = ?,
+                    state_revision = state_revision + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, eff_nick, eff_ver, now, account_id),
+            )
+            updated = c.execute("SELECT * FROM publish_accounts WHERE id = ?", (account_id,)).fetchone()
+            return self._publish_account_row_to_dict(updated) if updated is not None else None
+
+        if conn is not None:
+            return _do(conn)
+        with self.db.transaction() as c:
+            return _do(c)
+
+    def update_existing_publish_account(
+        self,
+        account_id: str,
+        *,
+        expected_platform_uid: str,
+        label: str,
+        platform_nickname: str | None,
+        storage_rel_path: str,
+        status: str = "ready",
+        last_verified_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        """Strictly update an existing bound account; returns None if deleted (NEVER resurrects via INSERT!)."""
+        now = utc_now_iso()
+        verified_ts = last_verified_at if last_verified_at is not None else now
+
+        def _do(c: sqlite3.Connection) -> dict[str, Any] | None:
+            row = c.execute(
+                "SELECT * FROM publish_accounts WHERE id = ? AND platform_uid = ?",
+                (account_id, expected_platform_uid),
+            ).fetchone()
+            if row is None:
+                return None
+            eff_label = label.strip() or str(row["label"])
+            eff_nick = platform_nickname if platform_nickname is not None else row["platform_nickname"]
+            cur = c.execute(
+                """
+                UPDATE publish_accounts
+                SET label = ?, platform_nickname = ?, storage_rel_path = ?,
+                    status = ?, state_revision = state_revision + 1,
+                    last_verified_at = ?, updated_at = ?
+                WHERE id = ? AND platform_uid = ?
+                """,
+                (eff_label, eff_nick, storage_rel_path, status, verified_ts, now, account_id, expected_platform_uid),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = c.execute("SELECT * FROM publish_accounts WHERE id = ?", (account_id,)).fetchone()
+            return self._publish_account_row_to_dict(updated) if updated is not None else None
+
+        if conn is not None:
+            return _do(conn)
+        with self.db.transaction() as c:
+            return _do(c)
+
+    def delete_publish_account(self, account_id: str, conn: sqlite3.Connection) -> bool:
+        cur = conn.execute("DELETE FROM publish_accounts WHERE id = ?", (account_id,))
+        return cur.rowcount > 0
+
+    def insert_publish_job(self, data: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
+        now = data.get("created_at") or utc_now_iso()
+        updated_at = data.get("updated_at") or now
+        pid = data["id"]
+        conn.execute(
+            """
+            INSERT INTO publish_jobs(
+                id, platform, project_id, source_job_id, source_media_revision,
+                source_asset_id, source_asset_sha256, account_id, account_label,
+                expected_platform_uid, mode, schedule_at, framing, title, description,
+                hashtags_json, status, progress, stage_code, stage_text, dispatch_id,
+                worker_owner, worker_pid, worker_pgid, worker_started_at, authorized_at,
+                quiescence_deadline, worker_terminated_at, packaged_rel_path,
+                screenshot_rel_path, remote_item_id, error_code, error_message,
+                reconciled_at, reconcile_outcome, reconcile_note, state_revision,
+                created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?
+            )
+            """,
+            (
+                pid,
+                data.get("platform", "douyin"),
+                data["project_id"],
+                data["source_job_id"],
+                int(data["source_media_revision"]),
+                data["source_asset_id"],
+                data["source_asset_sha256"],
+                data["account_id"],
+                data["account_label"],
+                data["expected_platform_uid"],
+                data["mode"],
+                data.get("schedule_at"),
+                data["framing"],
+                data["title"],
+                data.get("description", ""),
+                _jdumps(data.get("hashtags") or []),
+                data.get("status", "queued"),
+                int(data.get("progress", 0)),
+                data.get("stage_code", "QUEUED"),
+                data.get("stage_text", ""),
+                data["dispatch_id"],
+                data.get("worker_owner"),
+                data.get("worker_pid"),
+                data.get("worker_pgid"),
+                data.get("worker_started_at"),
+                data.get("authorized_at"),
+                data.get("quiescence_deadline"),
+                data.get("worker_terminated_at"),
+                data.get("packaged_rel_path"),
+                data.get("screenshot_rel_path"),
+                data.get("remote_item_id"),
+                data.get("error_code"),
+                data.get("error_message"),
+                data.get("reconciled_at"),
+                data.get("reconcile_outcome"),
+                data.get("reconcile_note"),
+                int(data.get("state_revision", 1)),
+                now,
+                updated_at,
+            ),
+        )
+        row = conn.execute("SELECT * FROM publish_jobs WHERE id = ?", (pid,)).fetchone()
+        assert row is not None
+        return self._publish_job_row_to_dict(row)
+
+    def get_publish_job_raw(
+        self,
+        publish_id: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        if conn is not None:
+            row = conn.execute("SELECT * FROM publish_jobs WHERE id = ?", (publish_id,)).fetchone()
+            return self._publish_job_row_to_dict(row) if row is not None else None
+        with self.db.read() as c:
+            row = c.execute("SELECT * FROM publish_jobs WHERE id = ?", (publish_id,)).fetchone()
+            return self._publish_job_row_to_dict(row) if row is not None else None
+
+    def list_publish_jobs_raw(
+        self,
+        *,
+        project_id: str | None = None,
+        source_job_id: str | None = None,
+        limit: int = 50,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if source_job_id:
+            clauses.append("source_job_id = ?")
+            params.append(source_job_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(200, int(limit or 50)))
+        sql = f"SELECT * FROM publish_jobs{where} ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(lim)
+        if conn is not None:
+            return [self._publish_job_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+        with self.db.read() as c:
+            return [self._publish_job_row_to_dict(r) for r in c.execute(sql, params).fetchall()]
+
+    def list_publish_jobs_for_snapshot(
+        self,
+        *,
+        terminal_limit: int = 100,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        """Include ALL unresolved/active publish jobs plus the latest N terminal publish jobs."""
+        sql_unresolved = (
+            "SELECT * FROM publish_jobs "
+            "WHERE status IN ('queued','preparing','uploading','submitting','needs_reconciliation') "
+            "ORDER BY created_at DESC, id DESC"
+        )
+        sql_terminal = (
+            "SELECT * FROM publish_jobs "
+            "WHERE status IN ('done','failed','cancelled') "
+            "ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+
+        def _do(c: sqlite3.Connection) -> list[dict[str, Any]]:
+            u_rows = [self._publish_job_row_to_dict(r) for r in c.execute(sql_unresolved).fetchall()]
+            t_rows = [self._publish_job_row_to_dict(r) for r in c.execute(sql_terminal, (max(1, int(terminal_limit)),)).fetchall()]
+            combined = {r["id"]: r for r in u_rows}
+            for r in t_rows:
+                combined.setdefault(r["id"], r)
+            return sorted(combined.values(), key=lambda x: (x["created_at"], x["id"]), reverse=True)
+
+        if conn is not None:
+            return _do(conn)
+        with self.db.read() as c:
+            return _do(c)
+
+    def has_unresolved_publish_job(
+        self,
+        account_id: str,
+        source_job_id: str,
+        source_media_revision: int,
+        conn: sqlite3.Connection,
+    ) -> bool:
+        row = conn.execute(
+            """
+            SELECT 1 FROM publish_jobs
+            WHERE account_id = ? AND source_job_id = ? AND source_media_revision = ?
+              AND status IN ('queued','preparing','uploading','submitting','needs_reconciliation')
+            LIMIT 1
+            """,
+            (account_id, source_job_id, int(source_media_revision)),
+        ).fetchone()
+        return row is not None
+
+    def unresolved_publish_ids_for_job(self, job_id: str, conn: sqlite3.Connection) -> list[str]:
+        rows = conn.execute(
+            """
+            SELECT id FROM publish_jobs
+            WHERE source_job_id = ?
+              AND status IN ('queued','preparing','uploading','submitting','needs_reconciliation')
+            ORDER BY created_at DESC, id DESC
+            """,
+            (job_id,),
+        ).fetchall()
+        return [str(r["id"]) for r in rows]
+
+    def unresolved_publish_ids_for_project(self, project_id: str, conn: sqlite3.Connection) -> list[str]:
+        rows = conn.execute(
+            """
+            SELECT id FROM publish_jobs
+            WHERE project_id = ?
+              AND status IN ('queued','preparing','uploading','submitting','needs_reconciliation')
+            ORDER BY created_at DESC, id DESC
+            """,
+            (project_id,),
+        ).fetchall()
+        return [str(r["id"]) for r in rows]
+
+    def unresolved_publish_ids_for_account(self, account_id: str, conn: sqlite3.Connection) -> list[str]:
+        rows = conn.execute(
+            """
+            SELECT id FROM publish_jobs
+            WHERE account_id = ?
+              AND status IN ('queued','preparing','uploading','submitting','needs_reconciliation')
+            ORDER BY created_at DESC, id DESC
+            """,
+            (account_id,),
+        ).fetchall()
+        return [str(r["id"]) for r in rows]

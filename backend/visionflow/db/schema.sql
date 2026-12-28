@@ -180,3 +180,85 @@ CREATE TABLE IF NOT EXISTS upload_receipts (
     response_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS publish_accounts (
+    id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL CHECK(platform IN ('douyin')),
+    label TEXT NOT NULL,
+    platform_uid TEXT NOT NULL,
+    platform_nickname TEXT,
+    storage_rel_path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('ready', 'expired', 'needs_verification')),
+    state_revision INTEGER NOT NULL DEFAULT 1,
+    last_verified_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(platform, platform_uid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_accounts_platform_created
+    ON publish_accounts(platform, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS publish_jobs (
+    id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL CHECK(platform IN ('douyin')),
+    project_id TEXT NOT NULL,
+    source_job_id TEXT NOT NULL,
+    source_media_revision INTEGER NOT NULL CHECK(source_media_revision >= 1),
+    source_asset_id TEXT NOT NULL,
+    source_asset_sha256 TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    account_label TEXT NOT NULL,
+    expected_platform_uid TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('draft', 'scheduled', 'immediate')),
+    schedule_at TEXT,
+    framing TEXT NOT NULL CHECK(framing IN ('original', 'letterbox_9_16')),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    hashtags_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL CHECK(status IN (
+        'queued', 'preparing', 'uploading', 'submitting',
+        'done', 'failed', 'needs_reconciliation', 'cancelled'
+    )),
+    progress INTEGER NOT NULL DEFAULT 0,
+    stage_code TEXT NOT NULL DEFAULT 'QUEUED',
+    stage_text TEXT NOT NULL DEFAULT '',
+    dispatch_id TEXT NOT NULL,
+    worker_owner TEXT,
+    worker_pid INTEGER,
+    worker_pgid INTEGER,
+    worker_started_at REAL,
+    authorized_at REAL,
+    quiescence_deadline REAL,
+    worker_terminated_at REAL,
+    packaged_rel_path TEXT,
+    screenshot_rel_path TEXT,
+    remote_item_id TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    reconciled_at TEXT,
+    reconcile_outcome TEXT CHECK(reconcile_outcome IS NULL OR reconcile_outcome IN ('confirmed_published', 'confirmed_not_published')),
+    reconcile_note TEXT,
+    state_revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY(source_job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_jobs_project_created
+    ON publish_jobs(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_publish_jobs_source_job
+    ON publish_jobs(source_job_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_publish_jobs_status
+    ON publish_jobs(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_jobs_unresolved_unique
+    ON publish_jobs(account_id, source_job_id, source_media_revision)
+    WHERE status IN ('queued', 'preparing', 'uploading', 'submitting', 'needs_reconciliation');
+
+CREATE TABLE IF NOT EXISTS publish_locks (
+    lock_key TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    holder_token TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);

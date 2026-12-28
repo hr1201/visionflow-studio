@@ -12,6 +12,10 @@ const projectPath = (value: string) => "/projects/" + id(value);
 const jobPath = (value: string) => "/jobs/" + id(value);
 const assetPath = (value: string) => "/assets/" + id(value);
 const boardPath = (value: string) => "/storyboards/" + id(value);
+const douyinPath = (jobId: string) => jobPath(jobId) + "/publish/douyin";
+const loginSessions = "/publish/douyin/login-sessions";
+const accountPath = (value: string) => "/publish/accounts/" + id(value);
+const publishPath = (value: string) => "/publish/jobs/" + id(value);
 
 function query(values?: object) {
   const params = new URLSearchParams();
@@ -98,20 +102,25 @@ async function postAdmission<R>(path: string, body: object, expected: 200 | 202,
   }
 }
 
-async function submitAdmission(identity: string, path: string, body: object) {
+async function submitAdmission(identity: string, path: string, body: object, validateFresh?: () => void) {
   // P1-R6-01: Derive admission storage key via digestBytes (crypto.subtle OR IncrementalSha256 fallback)
   // so plain HTTP deployments ALSO persist admission UUIDs across reloads!
   const key = "vf:admission:" + await digestBytes([new TextEncoder().encode(identity)]);
   let admission = admissions.get(key);
   if (!admission) {
-    admission = { request_id: uuid(), uncertain: false };
+    let stored: string | null = null;
     try {
       // A reload may have interrupted a committed request. Persist only its ID.
-      const stored = sessionStorage.getItem(key);
-      if (stored) admission = { request_id: stored, uncertain: true };
-      else sessionStorage.setItem(key, admission.request_id);
+      stored = sessionStorage.getItem(key);
     } catch {
       // A blocked or full sessionStorage still allows same-page retries.
+    }
+    if (stored) admission = { request_id: stored, uncertain: true };
+    else {
+      // A moving time window must never prevent replay of an earlier admission.
+      validateFresh?.();
+      admission = { request_id: uuid(), uncertain: false };
+      try { sessionStorage.setItem(key, admission.request_id); } catch { /* Storage may be blocked. */ }
     }
     admissions.set(key, admission);
   }
@@ -123,12 +132,12 @@ async function submitAdmission(identity: string, path: string, body: object) {
 
 type AdmissionInput<R> = R extends unknown ? Omit<R, "request_id"> : never;
 
-function admit(path: string, body: object) {
+function admit(path: string, body: object, validateFresh?: () => void) {
   // Join before hashing so even a fast response cannot race a second digest.
   const identity = canonical(["POST", "/api" + path, body]);
   const pending = inFlight.get(identity);
   if (pending) return pending;
-  const attempt = submitAdmission(identity, path, body).finally(() => inFlight.delete(identity));
+  const attempt = submitAdmission(identity, path, body, validateFresh).finally(() => inFlight.delete(identity));
   inFlight.set(identity, attempt);
   return attempt;
 }
@@ -473,6 +482,37 @@ export const api = {
   jobs: (filters?: T.JobQuery) => request<T.ListResponse<T.JobPublicDTO>>("/jobs" + query(filters)),
   job: (jobId: string) => request<T.JobPublicDTO>(jobPath(jobId)),
   deleteJob: (jobId: string) => remove(jobPath(jobId)),
+
+  publishCapabilities: () => request<T.PublishCapabilitiesDTO>("/publish/capabilities"),
+  publishAccounts: () => request<T.ListResponse<T.PublishAccountPublicDTO>>("/publish/accounts"),
+  startDouyinLogin: (body: { label?: string; account_id?: string }) =>
+    request<T.DouyinLoginSessionDTO>(loginSessions, "POST", body, 201),
+  importDouyinSession: (body: { raw_session: string; label?: string; account_id?: string }) =>
+    request<T.PublishAccountPublicDTO>("/publish/douyin/import-session", "POST", body),
+  douyinLogin: (sessionId: string) => request<T.DouyinLoginSessionDTO>(loginSessions + "/" + id(sessionId)),
+  cancelDouyinLogin: (sessionId: string) =>
+    request<T.DouyinLoginSessionDTO>(loginSessions + "/" + id(sessionId) + "/cancel", "POST"),
+  verifyPublishAccount: (accountId: string) =>
+    request<T.PublishAccountPublicDTO>(accountPath(accountId) + "/verify", "POST"),
+  deletePublishAccount: (accountId: string) =>
+    request<T.OkResponse & { deleted_id: string }>(accountPath(accountId), "DELETE"),
+  draftDouyinCopy: (jobId: string, media_revision: number) =>
+    request<T.DouyinCopy & { writer_used: T.StoryboardDTO["writer_used"] }>(
+      douyinPath(jobId) + "/draft-copy", "POST", { media_revision }),
+  publishDouyin: (jobId: string, body: AdmissionInput<T.DouyinPublishRequest>) =>
+    admit(douyinPath(jobId), body, () => {
+      if (body.mode !== "scheduled") return;
+      const leadMs = Date.parse(body.schedule_at ?? "") - Date.now();
+      if (!Number.isFinite(leadMs) || leadMs < 125 * 60_000 || leadMs > 14 * 86_400_000) {
+        throw new ApiError(422, { ok: false, code: "INVALID_SCHEDULE_TIME", error: "Invalid schedule time", details: {} });
+      }
+    }) as Promise<T.PublishAcceptedResponse>,
+  publishJobs: (filters?: { project_id?: string; source_job_id?: string; limit?: number }) =>
+    request<T.ListResponse<T.PublishJobPublicDTO>>("/publish/jobs" + query(filters)),
+  publishJob: (publishId: string) => request<T.PublishJobPublicDTO>(publishPath(publishId)),
+  cancelPublish: (publishId: string) => request<T.PublishJobPublicDTO>(publishPath(publishId) + "/cancel", "POST"),
+  reconcilePublish: (publishId: string, body: { resolution: T.PublishResolution; note?: string }) =>
+    request<T.PublishJobPublicDTO>(publishPath(publishId) + "/reconcile", "POST", body),
 
   settings: () => request<T.SettingsPublicDTO>("/settings"),
   saveSettings: (body: T.SettingsPut) => request<T.SettingsPublicDTO>("/settings", "PUT", unmasked(body)),

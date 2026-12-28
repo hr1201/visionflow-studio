@@ -340,7 +340,9 @@ def test_sse_gapless_snapshot_private_strip_logout_termination_and_orphan_recove
     live_sub = event_bus.subscribe(session_id=cookie_sid, snapshot_fn=lambda: {"projects": [], "jobs": [], "assets": [], "provider_status": {}, "server_time": "2026-12-25T00:00:00.000Z"})
     snap = live_sub.next_event(timeout=1.0)
     assert snap is not None and snap[1] == "snapshot"
-    assert client.post("/api/auth/logout", json={}).status_code == 200
+    # Cookie-authenticated state change without Origin MUST be rejected with 403 FORBIDDEN!
+    assert client.post("/api/auth/logout", json={}).status_code == 403
+    assert client.post("/api/auth/logout", json={}, headers={"Origin": "http://testserver"}).status_code == 200
     assert live_sub.next_event(timeout=1.0) is None
 
     # Startup orphan recovery converges stale 'videoing' job to 'failed' with ZERO video POSTs

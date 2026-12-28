@@ -129,6 +129,12 @@ class AppConfig:
     env_tts_bin: str = "edge-tts"
     env_tts_proxy: str | None = None
 
+    douyin_enabled: bool = False
+    douyin_chromium_path: str | None = None
+    douyin_max_concurrency: int = 1
+    douyin_login_timeout_sec: int = 180
+    douyin_publish_timeout_sec: int = 420
+
     web_dist_dir: Path | None = None
 
     def __post_init__(self) -> None:
@@ -138,6 +144,11 @@ class AppConfig:
         self.worker_concurrency = max(1, min(8, int(self.worker_concurrency or 1)))
         self.env_video_cooldown_sec = max(1, min(3600, int(self.env_video_cooldown_sec or 60)))
         self.env_video_poll_interval_sec = max(0.01, min(30.0, float(self.env_video_poll_interval_sec or 3.0)))
+        self.douyin_enabled = bool(self.douyin_enabled)
+        self.douyin_chromium_path = str(self.douyin_chromium_path).strip() or None if self.douyin_chromium_path else None
+        self.douyin_max_concurrency = max(1, min(2, int(self.douyin_max_concurrency or 1)))
+        self.douyin_login_timeout_sec = max(30, min(300, int(self.douyin_login_timeout_sec or 180)))
+        self.douyin_publish_timeout_sec = max(60, min(900, int(self.douyin_publish_timeout_sec or 420)))
 
     @property
     def db_path(self) -> Path:
@@ -160,12 +171,29 @@ class AppConfig:
         return self.data_dir / "uploads"
 
     @property
+    def douyin_secrets_dir(self) -> Path:
+        return self.data_dir / "secrets" / "douyin"
+
+    @property
+    def publish_tmp_dir(self) -> Path:
+        return self.data_dir / "tmp" / "publish"
+
+    @property
     def auth_required(self) -> bool:
         return bool(self.access_token.strip())
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.assets_dir, self.projects_dir, self.uploads_dir):
             d.mkdir(parents=True, exist_ok=True)
+        for priv_dir in (
+            self.data_dir / "secrets",
+            self.douyin_secrets_dir,
+            self.data_dir / "tmp",
+            self.publish_tmp_dir,
+        ):
+            priv_dir.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(priv_dir, 0o700)
 
 
 def load_config() -> AppConfig:
@@ -183,9 +211,16 @@ def load_config() -> AppConfig:
         except ValueError:
             return default
 
+    def _bool_env(name: str, default: bool = False) -> bool:
+        val = os.environ.get(name, "").strip().lower()
+        if not val:
+            return default
+        return val in ("1", "true", "yes", "on")
+
     llm_base_raw = os.environ.get("VF_LLM_API_BASE", "").strip()
     llm_key_raw = os.environ.get("VF_LLM_API_KEY", "").strip()
     tts_proxy_raw = os.environ.get("VF_TTS_PROXY", "").strip()
+    douyin_chromium_raw = os.environ.get("VF_DOUYIN_CHROMIUM_PATH", "").strip()
     web_dist_env = os.environ.get("VF_WEB_DIST_DIR", "").strip()
     if web_dist_env:
         web_dist: Path | None = Path(web_dist_env)
@@ -213,6 +248,11 @@ def load_config() -> AppConfig:
         env_llm_model=os.environ.get("VF_LLM_MODEL", "muse-spark").strip() or "muse-spark",
         env_tts_bin=os.environ.get("VF_TTS_BIN", "edge-tts").strip() or "edge-tts",
         env_tts_proxy=tts_proxy_raw or None,
+        douyin_enabled=_bool_env("VF_DOUYIN_ENABLED", False),
+        douyin_chromium_path=douyin_chromium_raw or None,
+        douyin_max_concurrency=_int_env("VF_DOUYIN_MAX_CONCURRENCY", 1),
+        douyin_login_timeout_sec=_int_env("VF_DOUYIN_LOGIN_TIMEOUT_SEC", 180),
+        douyin_publish_timeout_sec=_int_env("VF_DOUYIN_PUBLISH_TIMEOUT_SEC", 420),
         web_dist_dir=web_dist,
     )
 

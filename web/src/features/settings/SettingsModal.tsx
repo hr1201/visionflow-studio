@@ -2,8 +2,10 @@ import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { PlugZap, Save } from 'lucide-react'
 import { api, isMask } from '../../api/client'
+import { useStudioStore } from '../../api/sse'
+import { DouyinAccountPanel } from '../publish/DouyinAccountPanel'
 import type { SettingsPublicDTO, SettingsPut } from '../../api/types'
-import { Button, Modal, Toast } from '../../design/primitives'
+import { Button, Modal, Tabs, Toast } from '../../design/primitives'
 import { useI18n } from '../../i18n'
 
 function providerOrigin(base?:string|null){
@@ -118,8 +120,17 @@ function SettingsForm({settings:s,onClose}:{settings:SettingsPublicDTO,onClose:(
 export function SettingsModal({onClose}:{onClose:()=>void}){
   const {t,formatError}=useI18n()
   const settings=useQuery({queryKey:['settings'],queryFn:()=>api.settings(),gcTime:0})
-  return <Modal title={t('模型与连接','Models and connections')} onClose={onClose}>
-    {settings.data?<SettingsForm settings={settings.data} onClose={onClose}/>:settings.error?
-      <Toast>{formatError(settings.error)}</Toast>:t('加载中…','Loading…')}
+  const enabled=useStudioStore(s=>s.publishCapabilities?.effective_enabled)
+  const [selected,select]=useState<'models'|'douyin'>('models')
+  const tab=enabled?selected:'models'
+  const models=t('模型与连接','Models and connections')
+  return <Modal title={enabled?t('设置','Settings'):models} onClose={onClose}>
+    {enabled&&<Tabs<'models'|'douyin'> value={tab} onChange={select}
+      items={[['models',models],['douyin',t('发布渠道 · 抖音','Publishing · Douyin')]]}/>}
+    <div hidden={tab!=='models'}>
+      {settings.data?<SettingsForm settings={settings.data} onClose={onClose}/>:settings.error?
+        <Toast>{formatError(settings.error)}</Toast>:t('加载中…','Loading…')}
+    </div>
+    {enabled&&<div hidden={tab!=='douyin'}><DouyinAccountPanel/></div>}
   </Modal>
 }

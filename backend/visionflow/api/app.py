@@ -17,6 +17,7 @@ from visionflow.api.routes_events import build_events_router
 from visionflow.api.routes_jobs import build_jobs_router
 from visionflow.api.routes_media import build_media_router
 from visionflow.api.routes_projects import build_projects_router
+from visionflow.api.routes_publish import build_publish_router
 from visionflow.api.routes_settings import build_provider_status, build_settings_router
 from visionflow.config import AppConfig, SecretsStore, load_config
 from visionflow.db.database import Database, utc_now_iso
@@ -30,6 +31,8 @@ from visionflow.media.thumbnails import MAX_INPUT_IMAGE_BYTES, safe_resolve_unde
 from visionflow.providers.gemini import GeminiClient
 from visionflow.providers.tts import EdgeTTSProvider
 from visionflow.providers.video_api import OpenAICompatVideoProvider
+from visionflow.publishing.manager import PublishManager
+from visionflow.publishing.models import project_publish_account_public, project_publish_job_public
 
 APP_VERSION = "1.0.0"
 
@@ -160,6 +163,16 @@ def create_app(
     # Contract §5.5 #13: converge stale active jobs to failed on startup; NEVER silently auto-POST.
     worker.converge_orphaned_jobs(startup=True)
 
+    publish_manager = PublishManager(
+        cfg,
+        repo,
+        event_bus,
+        owner_id=worker.owner_id,
+        enabled=start_worker,
+        lease_ttl_sec=worker.lease_ttl_sec,
+    )
+    publish_manager.converge_orphaned_publishes_and_gc(startup=True)
+
     uploader = ChunkedUploadManager(
         cfg,
         repo,
@@ -168,13 +181,23 @@ def create_app(
     )
 
     def _build_snapshot() -> dict[str, Any]:
-        return {
+        snap: dict[str, Any] = {
             "projects": repo.list_projects(status="all"),
             "jobs": [project_job_public(r) for r in repo.list_jobs_raw()],
             "assets": repo.list_assets(scope="all"),
             "provider_status": build_provider_status(gemini, video_provider),
+            "publish_capabilities": publish_manager.capabilities(),
             "server_time": utc_now_iso(),
         }
+        # R2-P0-01: Suppress sensitive publishing accounts & jobs from SSE snapshot unless auth is configured!
+        if cfg.auth_required:
+            snap["publish_accounts"] = [
+                project_publish_account_public(r) for r in repo.list_publish_accounts_raw(platform="douyin")
+            ]
+            snap["publish_jobs"] = [
+                project_publish_job_public(r) for r in repo.list_publish_jobs_for_snapshot(terminal_limit=100)
+            ]
+        return snap
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -182,6 +205,7 @@ def create_app(
             yield
         finally:
             event_bus.close_all()
+            publish_manager.shutdown()
             worker.shutdown()
 
     app = FastAPI(title="VisionFlow Studio", version=APP_VERSION, lifespan=_lifespan)
@@ -199,6 +223,8 @@ def create_app(
     app.state.video_provider = video_provider
     app.state.tts_provider = tts_provider
     app.state.worker = worker
+    app.state.publish_manager = publish_manager
+    app.state.build_snapshot = _build_snapshot
 
     # P2-10: single authoritative /api/health endpoint lives in build_auth_router
     app.include_router(build_auth_router(auth))
@@ -236,6 +262,17 @@ def create_app(
         )
     )
     app.include_router(build_jobs_router(repo, auth, publish_event=event_bus.publish))
+    app.include_router(
+        build_publish_router(
+            cfg,
+            repo,
+            auth,
+            gemini,
+            video_provider,
+            publish_manager,
+            publish_event=event_bus.publish,
+        )
+    )
     app.include_router(
         build_events_router(auth, event_bus, _build_snapshot, heartbeat_sec=sse_heartbeat_sec)
     )

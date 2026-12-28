@@ -8,6 +8,7 @@ import { MediaPlayer } from '../../components/MediaPlayer'
 import { EmptyState, Studio } from '../../design/primitives'
 import { useI18n } from '../../i18n'
 import { JobMonitor } from '../jobs/JobMonitor'
+import { DouyinPublishAction } from '../publish/DouyinPublishModal'
 import { NarrationOptions, ReviewWorkbench, type Narration } from './ReviewWorkbench'
 import './dubbing.css'
 
@@ -178,7 +179,8 @@ export function DubbingProjectPage({ project }: { project: ProjectDTO }) {
           <ScanEye />{t('开始审查', 'Review recording')}</button>}
         {job.media_url && <button className="primary" onClick={() => go(3)}><Film />{t('回放成品', 'Play release')}</button>}
       </> : job.media_url && <>
-        <MediaPlayer key={job.id} job={job} />
+        <MediaPlayer key={job.id} job={job} actions={displayed =>
+          <DouyinPublishAction displayed={displayed} archived={archived}/>}/>
         {reviewable(job) && <button onClick={() => go(1)}><Edit3 />{t('重新编辑', 'Re-edit')}</button>}
       </>}
     </section>

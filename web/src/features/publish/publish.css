@@ -1,0 +1,58 @@
+.dy-editor, .dy-accounts, .dy-history {
+  min-inline-size: 0;
+  padding: 0;
+  border: 0;
+  gap: 13px;
+}
+.dy-release, .dy-history {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.dy-release strong, .dy-card .row > strong { flex: 1 1 10rem; }
+.dy-bind { align-items: end; }
+.dy-bind label { flex: 1 1 14rem; }
+.dy-bind button { min-height: 42px; }
+.dy-card {
+  background: #0b101c;
+  border: 1px solid var(--line);
+  padding: 16px;
+  border-radius: 12px;
+  gap: 9px;
+}
+.dy-card .badge:is([data-state=ready],[data-state=done]) { color: #65e3ba; background: #10b98114; }
+.dy-card .badge:is([data-state=needs_verification],[data-state=needs_reconciliation],[data-state=expired]) {
+  color: #ffd184;
+  background: #f59e0b14;
+}
+.dy-card[data-state=needs_reconciliation] { border-color: #f59e0b73; }
+.dy-card .badge[data-state=failed] { color: #ff97a9; }
+.dy-card progress { width: 100%; height: 7px; }
+.dy-login { background: var(--tint); }
+.dy-login img { width: min(228px, 100%); margin: 8px auto; padding: 10px; background: white; border-radius: 10px; }
+.dy-import textarea {
+  width: 100%;
+  min-height: 92px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  resize: vertical;
+}
+.dy-diagnostic { display: block; width: 100%; height: auto; border-radius: 8px; }
+.dy-editor [aria-invalid=true] { border-color: var(--color-warning); }
+.dy-tags button {
+  border-radius: 20px;
+  font-size: 13px;
+  padding: 4px 10px;
+  min-height: 30px;
+  color: var(--color-accent);
+  background: var(--tint);
+}
+.dy-options { gap: 8px; }
+.dy-options .filters { flex-wrap: nowrap; align-items: stretch; }
+.dy-options .filters button { flex: 1 1 auto; }
+.dy-editor > button.primary { min-height: 44px; }
+@media (max-width: 480px) {
+  .dy-options .filters { flex-direction: column; }
+  .dy-bind > button, .dy-card .row > button { flex: 1 1 auto; }
+  .dy-card { padding: 12px; }
+  .dy-editor input[type=datetime-local] { min-width: 0; appearance: none; }
+}

@@ -647,6 +647,97 @@ def prepare_extend_reference_clip(
         raise
 
 
+def render_letterbox_9_16(
+    src_path: Path,
+    dest_path: Path,
+    *,
+    bg_hex: str = "0x0B0D12",
+    cancel_proc_hook: Any | None = None,
+) -> dict[str, Any]:
+    """Render a 1080x1920 9:16 cinema letterbox video fitting strictly within a 1080x1360 safe zone (y >= 180)."""
+    info = probe_av_streams(src_path)
+    if not info["valid_video"]:
+        raise FFmpegError("Source video is invalid or unreadable for 9:16 packaging.")
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dest_path.parent / f".{dest_path.stem}.{uuid.uuid4().hex[:6]}.mp4"
+    # Fit strictly inside BOTH width=1080 and safe height=1360, even dims, centered horizontally,
+    # placed at y = max(180, (1360 - ih)/2 + 180) leaving >= 380px clear below for Douyin caption/UI.
+    vf = (
+        "scale=1080:1360:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad=1080:1920:(1080-iw)/2:max(180\\,(1360-ih)/2+180):color={bg_hex},"
+        "setsar=1,fps=24"
+    )
+    cmd = ["ffmpeg", "-y", "-i", str(src_path)]
+    has_audio = bool(info.get("has_audio"))
+    if not has_audio:
+        cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+    cmd.extend(
+        [
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "fast",
+            "-crf",
+            "19",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "160k",
+        ]
+    )
+    if not has_audio:
+        cmd.extend(["-map", "0:V:0", "-map", "1:a:0", "-shortest"])
+    else:
+        cmd.extend(["-map", "0:V:0", "-map", "0:a:0"])
+    cmd.extend(["-movflags", "+faststart", str(tmp_out)])
+
+    try:
+        if cancel_proc_hook is None:
+            run_ffmpeg(cmd, timeout=600)
+        else:
+            popen_kw: dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            if os.name == "nt":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kw)
+            cancel_proc_hook(proc)
+            try:
+                _out, err = proc.communicate(timeout=600)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                proc.wait()
+                raise FFmpegError("FFmpeg 9:16 packaging timed out.") from exc
+            finally:
+                cancel_proc_hook(None)
+            if proc.returncode != 0:
+                raise FFmpegError(f"FFmpeg 9:16 packaging failed: {err.decode('utf-8', errors='replace')[-300:]}")
+        out_info = probe_av_streams(tmp_out)
+        if not out_info["valid_video"] or (out_info["width"], out_info["height"]) != (1080, 1920):
+            tmp_out.unlink(missing_ok=True)
+            raise FFmpegError("Packaged 9:16 video failed FFprobe geometry validation.")
+        os.replace(tmp_out, dest_path)
+        return {
+            "output_path": str(dest_path),
+            "width": out_info["width"],
+            "height": out_info["height"],
+            "duration_sec": out_info["duration"],
+            "size_bytes": dest_path.stat().st_size,
+        }
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
 def render_legacy_film(
     work_dir: Path,
     aspect_ratio: str,
