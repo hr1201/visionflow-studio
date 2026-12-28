@@ -487,6 +487,9 @@ class PublishManager:
                 self._login_sessions[sid] = sess
 
             def _worker() -> None:
+                final_status = "failed"
+                final_error: str | None = "DOUYIN_LOGIN_EXPIRED"
+                final_account_id: str | None = account_id
                 try:
                     def _on_qr() -> None:
                         try:
@@ -520,9 +523,8 @@ class PublishManager:
                     )
 
                     if sess.cancel_event.is_set():
-                        with sess.commit_lock, self._state_lock:
-                            sess.status = "cancelled"
-                            sess.error_code = None
+                        final_status = "cancelled"
+                        final_error = None
                         return
 
                     if res.ok and res.event == "login_succeeded" and res.platform_uid and tmp_storage.is_file():
@@ -531,10 +533,8 @@ class PublishManager:
                             if not isinstance(parsed_st, dict):
                                 raise ValueError("invalid storage_state")
                         except Exception:
-                            with sess.commit_lock, self._state_lock:
-                                if sess.status != "cancelled":
-                                    sess.status = "failed"
-                                    sess.error_code = "DOUYIN_LOGIN_EXPIRED"
+                            final_status = "failed"
+                            final_error = "DOUYIN_LOGIN_EXPIRED"
                             return
 
                         uid = res.platform_uid.strip()
@@ -542,9 +542,8 @@ class PublishManager:
                         # Serialize cancel vs credential persistence under sess.commit_lock!
                         with sess.commit_lock:
                             if sess.cancel_event.is_set() or sess.status == "cancelled":
-                                with self._state_lock:
-                                    sess.status = "cancelled"
-                                    sess.error_code = None
+                                final_status = "cancelled"
+                                final_error = None
                                 return
 
                             extra_lock: tuple[threading.Lock, str] | None = None
@@ -553,9 +552,8 @@ class PublishManager:
                                 if target_acc is not None:
                                     if uid != str(target_acc["platform_uid"]):
                                         self._safe_unlink(tmp_storage)
-                                        with self._state_lock:
-                                            sess.status = "failed"
-                                            sess.error_code = "ACCOUNT_IDENTITY_MISMATCH"
+                                        final_status = "failed"
+                                        final_error = "ACCOUNT_IDENTITY_MISMATCH"
                                         return
                                     # P1 #5 & #8: Atomically verify existence + update DB + replace file inside ONE transaction!
                                     replaced_meta: tuple[Path, bool, bytes | None] | None = None
@@ -590,9 +588,8 @@ class PublishManager:
                                         raise
                                     if fail_code is not None or updated is None:
                                         self._safe_unlink(tmp_storage)
-                                        with self._state_lock:
-                                            sess.status = "failed"
-                                            sess.error_code = fail_code or "ACCOUNT_NOT_FOUND"
+                                        final_status = "failed"
+                                        final_error = fail_code or "ACCOUNT_NOT_FOUND"
                                         return
                                 else:
                                     # P1 #5, #8 & #9: Lock -> re-check inside transaction -> allocate fresh ID if deleted -> atomic DB+file!
@@ -604,9 +601,8 @@ class PublishManager:
                                             extra_lock = self._try_acquire_account(extra_aid)
                                             if extra_lock is None:
                                                 self._safe_unlink(tmp_storage)
-                                                with self._state_lock:
-                                                    sess.status = "failed"
-                                                    sess.error_code = "ACCOUNT_BUSY"
+                                                final_status = "failed"
+                                                final_error = "ACCOUNT_BUSY"
                                                 return
                                         replaced_meta = None
                                         updated = None
@@ -655,44 +651,47 @@ class PublishManager:
                                             raise
                                         if fail_code is not None or updated is None:
                                             self._safe_unlink(tmp_storage)
-                                            with self._state_lock:
-                                                sess.status = "failed"
-                                                sess.error_code = fail_code or "ACCOUNT_BUSY"
+                                            final_status = "failed"
+                                            final_error = fail_code or "ACCOUNT_BUSY"
                                             return
                                 self._emit("publish_account.updated", {"account": project_publish_account_public(updated)})
-                                with self._state_lock:
-                                    sess.account_id = str(updated["id"])
-                                    sess.status = "succeeded"
-                                    sess.error_code = None
+                                final_account_id = str(updated["id"])
+                                final_status = "succeeded"
+                                final_error = None
                                 return
                             finally:
                                 if extra_aid is not None and extra_lock is not None:
                                     self._release_account(extra_aid, extra_lock)
 
-                    with sess.commit_lock, self._state_lock:
-                        if sess.status == "cancelled" or sess.cancel_event.is_set():
-                            sess.status = "cancelled"
-                            sess.error_code = None
-                        elif res.error_code == "DOUYIN_TIMEOUT":
-                            sess.status = "expired"
-                            sess.error_code = "DOUYIN_TIMEOUT"
-                        else:
-                            sess.status = "failed"
-                            sess.error_code = res.error_code or "DOUYIN_LOGIN_EXPIRED"
+                    if sess.status == "cancelled" or sess.cancel_event.is_set():
+                        final_status = "cancelled"
+                        final_error = None
+                    elif res.error_code == "DOUYIN_TIMEOUT":
+                        final_status = "expired"
+                        final_error = "DOUYIN_TIMEOUT"
+                    else:
+                        final_status = "failed"
+                        final_error = res.error_code or "DOUYIN_LOGIN_EXPIRED"
                 except Exception:
-                    with sess.commit_lock, self._state_lock:
-                        if sess.status != "cancelled":
-                            sess.status = "failed"
-                            sess.error_code = "DOUYIN_LOGIN_EXPIRED"
+                    final_status = "failed"
+                    final_error = "DOUYIN_LOGIN_EXPIRED"
                 finally:
-                    # P1 #10: Cleanup errors MUST NEVER skip releasing locks or browser slot!
+                    # Release tmp files, account lock, AND browser slot BEFORE exposing terminal sess.status
+                    # so callers polling terminal state immediately see active_browser_sessions==0 and can retry!
                     self._safe_unlink(tmp_storage)
                     self._safe_rmtree(sess_dir)
-                    with self._state_lock:
-                        sess.finished_at_mono = time.monotonic()
                     if account_id and acct_lock is not None:
                         self._release_account(account_id, acct_lock)
                     self._release_browser_slot(browser_slot)
+                    with sess.commit_lock, self._state_lock:
+                        if sess.status == "cancelled" or (sess.cancel_event.is_set() and final_status != "succeeded"):
+                            sess.status = "cancelled"
+                            sess.error_code = None
+                        else:
+                            sess.account_id = final_account_id
+                            sess.status = final_status
+                            sess.error_code = final_error
+                        sess.finished_at_mono = time.monotonic()
 
             threading.Thread(target=_worker, daemon=True, name=f"vf-dy-login-{sid[-6:]}").start()
             worker_started = True
